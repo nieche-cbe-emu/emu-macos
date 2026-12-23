@@ -13,8 +13,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleName</key><string>NiecheEmu</string>
   <key>CFBundleDisplayName</key><string>尼彩 CBE 模拟器</string>
   <key>CFBundleIdentifier</key><string>local.nieche.cbeemu</string>
-  <key>CFBundleVersion</key><string>1.0</string>
-  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>CFBundleVersion</key><string>1.0.0</string>
+  <key>CFBundleShortVersionString</key><string>1.0.0</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleExecutable</key><string>NiecheEmu</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
@@ -57,24 +57,26 @@ echo "SDK：$(basename "$BUILT")"
 
 cp icons/NiecheEmu.icns "$APP/Contents/Resources/"
 
-ENGINE="${CARGO_TARGET_DIR:-$HOME/.cache/nieche-rust}/release/engine"
-if [ -x "$ENGINE" ]; then
+ENGINE=""
+for e in "$APP/Contents/Resources/engine" "../emu-core-rs/target/release/engine" "${CARGO_TARGET_DIR:-$HOME/.cache/nieche-rust}/release/engine"; do
+  [ -x "$e" ] && ENGINE="$e" && break
+done
+
+if [ -n "$ENGINE" ]; then
   cp "$ENGINE" "$APP/Contents/Resources/engine"
-  echo "已打包 Rust 引擎"
+  echo "已打包 Rust 引擎 ($ENGINE)"
 else
-  echo "没找到 Rust 引擎（$ENGINE），app 会回落到 Python 引擎"
+  echo "没找到 Rust 引擎，app 会回落到 Python 引擎"
 fi
 
 sign_app() {
-  [ -x "$APP/Contents/Resources/engine" ] &&     codesign --force --sign - "$APP/Contents/Resources/engine" >/dev/null 2>&1
+  [ -x "$APP/Contents/Resources/engine" ] && codesign --force --sign - "$APP/Contents/Resources/engine" >/dev/null 2>&1
   codesign --force --sign - "$APP" >/dev/null 2>&1
   codesign --verify --strict --deep "$APP" 2>&1 | sed 's/^/   /'
 }
 
 PROJ="$(cd .. && pwd)"
-cat > "$APP/Contents/Resources/project_dir" <<EOF
-$PROJ
-EOF
+echo "$PROJ" > "$APP/Contents/Resources/project_dir"
 echo "已构建 $APP"
 
 sign_app

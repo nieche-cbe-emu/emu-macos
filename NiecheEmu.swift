@@ -194,6 +194,15 @@ final class Engine: ObservableObject {
                     self?.append(log: "模块请求退出")
                     self?.stop()
                 }
+            } else if tag == Data("INP0".utf8) {
+                let len = Int(le32(4))
+                guard buf.count >= 8 + len else { return }
+                let body = buf.subdata(in: 8..<(8 + len))
+                buf.removeSubrange(0..<(8 + len))
+                let gen = generation
+                if let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any] {
+                    DispatchQueue.main.async { [weak self] in self?.askInput(obj, gen) }
+                }
             } else if tag == Data("LOG0".utf8) {
                 let len = Int(le32(4))
                 guard buf.count >= 8 + len else { return }
@@ -204,6 +213,26 @@ final class Engine: ObservableObject {
                 buf.removeFirst()
             }
         }
+    }
+
+    private func askInput(_ req: [String: Any], _ gen: Int) {
+        guard gen == generation else { return }
+        let title = req["title"] as? String ?? ""
+        let limit = req["max"] as? Int ?? 0
+        let secret = req["password"] as? Bool ?? false
+        let frame = NSRect(x: 0, y: 0, width: 260, height: 24)
+        let tf = secret ? NSSecureTextField(frame: frame) : NSTextField(frame: frame)
+        tf.stringValue = req["text"] as? String ?? ""
+        let a = NSAlert()
+        a.messageText = title.isEmpty ? (secret ? "输入密码" : "输入文字") : title
+        a.informativeText = "最多 \(limit) 个字"
+        a.accessoryView = tf
+        a.addButton(withTitle: "好")
+        a.addButton(withTitle: "取消")
+        a.window.initialFirstResponder = tf
+        let ok = a.runModal() == .alertFirstButtonReturn
+        guard gen == generation else { return }
+        send(["input": ok ? tf.stringValue as Any : NSNull()])
     }
 
     private func le16(_ o: Int) -> UInt16 {
@@ -496,6 +525,10 @@ struct ContentView: View {
     private func installKeyMonitor() {
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { ev in
 
+            if ev.type == .keyUp, let id = keymap.phoneKey(code: ev.keyCode),
+               heldKeys.remove(id) != nil {
+                engine.send(["keys": heldKeys.reduce(0) { $0 | keymap.mask($1) }])
+            }
             if let r = NSApp.keyWindow?.firstResponder,
                r is NSTextView || r is NSTextField { return ev }
             guard let id = keymap.phoneKey(code: ev.keyCode) else { return ev }
