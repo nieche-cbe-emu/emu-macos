@@ -84,10 +84,16 @@ final class GameLibrary: ObservableObject {
         let scoped = src.startAccessingSecurityScopedResource()
         defer { if scoped { src.stopAccessingSecurityScopedResource() } }
         do {
-            if FileManager.default.fileExists(atPath: dst.path) {
-                try FileManager.default.removeItem(at: dst)
+            let fm = FileManager.default
+            if MirrorSafety.sameFile(src, dst) { return dst }
+            let tmp = root.appendingPathComponent(".mount-" + UUID().uuidString)
+            defer { try? fm.removeItem(at: tmp) }
+            try fm.copyItem(at: src, to: tmp)
+            if fm.fileExists(atPath: dst.path) {
+                _ = try fm.replaceItemAt(dst, withItemAt: tmp)
+            } else {
+                try fm.moveItem(at: tmp, to: dst)
             }
-            try FileManager.default.copyItem(at: src, to: dst)
             reload()
             note = "已挂载 \(dst.lastPathComponent)"
             return dst
@@ -144,7 +150,6 @@ final class CatalogClient: ObservableObject {
     @Published var status = ""
     @Published var busy = false
     @Published var downloading: String?
-    @Published var progress: Double = 0
 
     static let defaultMirror = ""
 
@@ -242,7 +247,7 @@ final class CatalogClient: ObservableObject {
             status = "\(e.title) 的文件名不合法，没有下载"
             return
         }
-        downloading = e.file; progress = 0
+        downloading = e.file
         defer { downloading = nil }
         do {
             let (data, resp) = try await URLSession.shared.data(
@@ -269,7 +274,6 @@ final class CatalogClient: ObservableObject {
 struct LibraryPane: View {
     @ObservedObject var lib: GameLibrary
     @Binding var selected: GameItem?
-    var projectDir: URL
     var onLaunch: (GameItem) -> Void
     @State private var showCatalog = false
     @State private var showSaves = false
@@ -321,7 +325,6 @@ struct LibraryPane: View {
                 Menu {
                     Button("存档管理…") { showSaves = true }
                     Divider()
-                    Button("导入项目自带的全部游戏") { importProjectGames() }
                     Button("在访达中打开库目录") { NSWorkspace.shared.open(lib.root) }
                     Button("打开数据目录") { NSWorkspace.shared.open(DataHome.root) }
                 } label: { Image(systemName: "ellipsis.circle") }
@@ -337,17 +340,6 @@ struct LibraryPane: View {
         .frame(minWidth: 210, idealWidth: 240, maxWidth: 280)
         .sheet(isPresented: $showCatalog) { CatalogSheet(lib: lib) }
         .sheet(isPresented: $showSaves) { SaveSheet() }
-    }
-
-    private func importProjectGames() {
-        let src = projectDir.appendingPathComponent("assets/cbe")
-        let items = (try? FileManager.default.contentsOfDirectory(at: src,
-                                                                  includingPropertiesForKeys: nil)) ?? []
-        var n = 0
-        for u in items where u.pathExtension.lowercased() == "cbe" {
-            if lib.mount(u) != nil { n += 1 }
-        }
-        lib.note = n > 0 ? "已从项目导入 \(n) 个游戏" : "项目目录里没找到 .cbe"
     }
 
     private func mountPicker() {
@@ -454,6 +446,7 @@ struct CatalogSheet: View {
                     } else {
                         Button("下载") { Task { await cat.download(e, into: lib) } }
                             .buttonStyle(.borderless)
+                            .disabled(cat.downloading != nil)
                     }
                 }
             }

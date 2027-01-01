@@ -23,6 +23,15 @@ enum MirrorSafety {
         return host == indexHost
     }
 
+    static func sameFile(_ a: URL, _ b: URL) -> Bool {
+        func id(_ u: URL) -> NSObject? {
+            (try? u.resolvingSymlinksInPath().resourceValues(forKeys: [.fileResourceIdentifierKey]))?
+                .fileResourceIdentifier as? NSObject
+        }
+        guard let x = id(a), let y = id(b) else { return false }
+        return x.isEqual(y)
+    }
+
     static func isInside(_ dst: URL, root: URL) -> Bool {
         let r = root.standardizedFileURL.resolvingSymlinksInPath().path
         let d = dst.standardizedFileURL.resolvingSymlinksInPath()

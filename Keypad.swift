@@ -9,25 +9,25 @@ struct PhoneKey: Identifiable, Hashable {
     static let all: [PhoneKey] = [
         .init(id: "lsk",   label: "左软键", defaultBits: [12]),
         .init(id: "rsk",   label: "右软键", defaultBits: []),
-        .init(id: "call",  label: "呼叫",   defaultBits: [20]),
+        .init(id: "call",  label: "呼叫",   defaultBits: [31]),
         .init(id: "end",   label: "挂断",   defaultBits: [13]),
         .init(id: "up",    label: "▲",     defaultBits: [2, 17]),
         .init(id: "down",  label: "▼",     defaultBits: [8, 18]),
         .init(id: "left",  label: "◀",     defaultBits: [4, 15]),
         .init(id: "right", label: "▶",     defaultBits: [6, 16]),
         .init(id: "ok",    label: "OK",    defaultBits: [5, 14]),
-        .init(id: "k1",    label: "1",     defaultBits: [19]),
-        .init(id: "k2",    label: "2",     defaultBits: [18]),
-        .init(id: "k3",    label: "3",     defaultBits: [20]),
-        .init(id: "k4",    label: "4",     defaultBits: [15]),
-        .init(id: "k5",    label: "5",     defaultBits: [14]),
-        .init(id: "k6",    label: "6",     defaultBits: [16]),
-        .init(id: "k7",    label: "7",     defaultBits: [21]),
-        .init(id: "k8",    label: "8",     defaultBits: [17]),
-        .init(id: "k9",    label: "9",     defaultBits: [22]),
-        .init(id: "star",  label: "✱",     defaultBits: [23]),
-        .init(id: "k0",    label: "0",     defaultBits: [24]),
-        .init(id: "pound", label: "#",     defaultBits: [25]),
+        .init(id: "k1",    label: "1",     defaultBits: [1]),
+        .init(id: "k2",    label: "2",     defaultBits: [2]),
+        .init(id: "k3",    label: "3",     defaultBits: [3]),
+        .init(id: "k4",    label: "4",     defaultBits: [4]),
+        .init(id: "k5",    label: "5",     defaultBits: [5]),
+        .init(id: "k6",    label: "6",     defaultBits: [6]),
+        .init(id: "k7",    label: "7",     defaultBits: [7]),
+        .init(id: "k8",    label: "8",     defaultBits: [8]),
+        .init(id: "k9",    label: "9",     defaultBits: [9]),
+        .init(id: "star",  label: "✱",     defaultBits: [11]),
+        .init(id: "k0",    label: "0",     defaultBits: [0]),
+        .init(id: "pound", label: "#",     defaultBits: [10]),
     ]
     static func find(_ id: String) -> PhoneKey { all.first { $0.id == id } ?? all[0] }
 }
@@ -57,6 +57,12 @@ let keyCodeNames: [UInt16: String] = [
 
 func keyCodeName(_ c: UInt16) -> String { keyCodeNames[c] ?? "键码 \(c)" }
 
+private let staleBits: [String: [Int]] = [
+    "call": [20], "star": [23], "k0": [24], "pound": [25],
+    "k1": [19], "k2": [18], "k3": [20], "k4": [15], "k5": [14],
+    "k6": [16], "k7": [21], "k8": [17], "k9": [22],
+]
+
 final class KeyMap: ObservableObject {
     @Published var bits: [String: [Int]] = [:] { didSet { save() } }
 
@@ -65,11 +71,11 @@ final class KeyMap: ObservableObject {
     private(set) var codeIndex: [UInt16: String] = [:]
 
     init() {
-        if let d = UserDefaults.standard.dictionary(forKey: "keymap") as? [String: [Int]],
-           !d.isEmpty {
+        let store = UserDefaults.standard
+        if let d = store.dictionary(forKey: "keybits") as? [String: [Int]] {
             bits = d
-        } else {
-            bits = Dictionary(uniqueKeysWithValues: PhoneKey.all.map { ($0.id, $0.defaultBits) })
+        } else if let old = store.dictionary(forKey: "keymap") as? [String: [Int]] {
+            bits = old.filter { $0.value != staleBits[$0.key] }
         }
         if let d = UserDefaults.standard.dictionary(forKey: "keyboard") as? [String: [Int]],
            !d.isEmpty {
@@ -79,7 +85,10 @@ final class KeyMap: ObservableObject {
         }
         rebuildIndex()
     }
-    private func save() { UserDefaults.standard.set(bits, forKey: "keymap") }
+    private func save() {
+        let changed = bits.filter { $0.value != PhoneKey.find($0.key).defaultBits }
+        UserDefaults.standard.set(changed, forKey: "keybits")
+    }
     private func saveKB() {
         UserDefaults.standard.set(kb.mapValues { $0.map { Int($0) } }, forKey: "keyboard")
     }
@@ -110,7 +119,7 @@ final class KeyMap: ObservableObject {
     }
 
     func reset() {
-        bits = Dictionary(uniqueKeysWithValues: PhoneKey.all.map { ($0.id, $0.defaultBits) })
+        bits = [:]
         kb = defaultKeyboard
     }
     func mask(_ id: String) -> Int {
@@ -234,9 +243,7 @@ struct KeyMapEditor: View {
             Text("""
                  「键盘按键」改的是电脑上哪个键对应手机上的哪个键——点「录制」再按一下\
                  想用的键即可，一个手机键可以绑多个。Esc 放弃录制。
-                 「键位掩码」是手机键对应模块里的哪几个位，一般不用动：方向键、中心键、\
-                 软键是从游戏实际查询的掩码反推的；数字 1/3/7/9/✱/0/# 是顺排的猜测。
-                 用 `python3 tools/keyprobe.py <模块>` 可以对单个游戏逐位试。
+                 「键位掩码」是手机键对应的位号，默认值照原机固件的键位表，一般不用动。
                  """)
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

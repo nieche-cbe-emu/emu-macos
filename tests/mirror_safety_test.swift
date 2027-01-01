@@ -55,6 +55,17 @@ struct MirrorSafetyTest {
         check(!MirrorSafety.isInside(root.appendingPathComponent("../x"), root: root), "isInside 挡住 ..")
         check(!MirrorSafety.isInside(root.appendingPathComponent("sub/x"), root: root), "isInside 不收子目录")
 
+        let one = root.appendingPathComponent("one.cbe")
+        let two = root.appendingPathComponent("two.cbe")
+        let link = root.appendingPathComponent("link.cbe")
+        try! Data("1".utf8).write(to: one)
+        try! Data("1".utf8).write(to: two)
+        try! FileManager.default.createSymbolicLink(at: link, withDestinationURL: one)
+        check(MirrorSafety.sameFile(one, one), "同一路径是同一个文件")
+        check(MirrorSafety.sameFile(link, one), "软链接指向的是同一个文件")
+        check(!MirrorSafety.sameFile(one, two), "内容相同不算同一个文件")
+        check(!MirrorSafety.sameFile(one, root.appendingPathComponent("none")), "不存在的不算")
+
         print(bad == 0 ? "ok" : "\(bad) 条不符")
         exit(bad == 0 ? 0 : 1)
     }

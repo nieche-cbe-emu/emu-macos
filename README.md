@@ -7,7 +7,7 @@ CoolBar `.cbe` 模拟器的 macOS 外壳（SwiftUI）。窗口、绘制、键盘
 
 ## 特性
 
-- 键盘与虚拟键盘输入，鼠标点击映射为触摸
+- 键盘与虚拟键盘输入，键位可自定义；鼠标点击映射为触摸
 - 缩放、旋转、多种放大算法
 - 帧率可任意设定，并显示实测帧率
 - 游戏库：记录用过的模块
@@ -37,16 +37,14 @@ xattr -dr com.apple.quarantine /Applications/NiecheEmu.app
 ./package.sh    # 再打成 ../NiecheEmu-macos.zip
 ```
 
-`build.sh` 按以下顺序查找 `engine`：app 包内 `Resources/engine`、
-`../rust/target/release/engine`、`$CARGO_TARGET_DIR/release/engine`、
-`~/.cache/nieche-rust/release/engine`。找不到则启动时报错。
+`build.sh` 先找 `$CARGO_TARGET_DIR/release/engine`，再找
+`../emu-core-rs/target/release/engine`，都没有就中止。
 
 ## 环境变量
 
 | 变量 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
 | `NIECHE_HOME` | 路径 | 应用支持目录 | 数据根：存档与模块虚拟文件系统 |
-| `NIECHE_DIR` | 路径 | 见 `Resources/project_dir` | 项目目录，用于定位资源 |
 | `NIECHE_MODULE` | 路径 | 无 | 启动时直接加载该模块 |
 | `NIECHE_UPSCALE` | 字符串 | `nearest` | 放大算法，取 `Scale2x` 等 |
 | `NIECHE_SNAPSHOT` | 路径 | 无 | 把指定帧写成 PNG 后退出 |

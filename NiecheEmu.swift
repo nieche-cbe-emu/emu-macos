@@ -1,16 +1,21 @@
-
 import SwiftUI
 import AppKit
-
-let FPS_MIN = 1
-let FPS_MAX = 240
 import ImageIO
 import UniformTypeIdentifiers
 
-final class Engine: ObservableObject {
+let FPS_MIN = 1
+let FPS_MAX = 240
+
+final class ScreenFeed: ObservableObject {
     @Published var image: CGImage?
-    @Published var frame: Int = 0
     @Published var fps: Double = 0
+    var frame = 0
+    var width = 240
+    var height = 400
+}
+
+final class Engine: ObservableObject {
+    let screen = ScreenFeed()
     @Published var logs: [String] = []
     @Published var title: String = "（未加载模块）"
     @Published var running = false
@@ -22,11 +27,12 @@ final class Engine: ObservableObject {
 
     private let ioQueue = DispatchQueue(label: "nieche.engine.io")
     private var buf = Data()
+    private var bufOwner = 0
     private var px32 = [UInt32]()
     private var upBuf = [UInt32]()
 
     private let pendingLock = NSLock()
-    private var pending: (CGImage, Int)?
+    private var pending: (CGImage, Int, Int)?
     private var drainScheduled = false
 
     let audio = AudioOut()
@@ -35,55 +41,36 @@ final class Engine: ObservableObject {
     private var lastTick = CFAbsoluteTimeGetCurrent()
     private var framesSinceTick = 0
     private var gw = 240, gh = 400
-    private(set) var width = 240
-    private(set) var height = 400
 
-    var projectDir: URL
-    init(projectDir: URL) {
-        self.projectDir = projectDir
-
+    init() {
         if let m = ProcessInfo.processInfo.environment["NIECHE_UPSCALE"],
            let v = UpscaleMode(rawValue: m) { mode = v }
     }
 
-    private func engineCommand(module: URL, fps: Int) -> (URL, [String], String)? {
-        #if DEV_PY
-        if let dev = devPythonEngine(projectDir: projectDir, module: module, fps: fps) {
-            return dev
-        }
-        #endif
+    private func engineURL() -> URL? {
         var cands: [URL] = []
-        if let r = Bundle.main.resourceURL {
-            cands.append(r.appendingPathComponent("engine"))
-        }
-        cands.append(projectDir.appendingPathComponent("rust/target/release/engine"))
+        if let r = Bundle.main.resourceURL { cands.append(r.appendingPathComponent("engine")) }
         if let c = ProcessInfo.processInfo.environment["CARGO_TARGET_DIR"] {
             cands.append(URL(fileURLWithPath: c).appendingPathComponent("release/engine"))
         }
-        cands.append(URL(fileURLWithPath: NSHomeDirectory())
-            .appendingPathComponent(".cache/nieche-rust/release/engine"))
-        for c in cands {
-
+        return cands.first {
             var isDir: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: c.path, isDirectory: &isDir),
-                  !isDir.boolValue,
-                  FileManager.default.isExecutableFile(atPath: c.path) else { continue }
-            return (c, [module.path, "--fps", String(fps)], "Rust")
+            return FileManager.default.fileExists(atPath: $0.path, isDirectory: &isDir)
+                && !isDir.boolValue
+                && FileManager.default.isExecutableFile(atPath: $0.path)
         }
-        return nil
     }
 
     func start(module: URL, fps: Int = 30) {
         stop()
-        guard let (exe, argv, which) = engineCommand(module: module, fps: fps) else {
+        guard let exe = engineURL() else {
             append(log: "找不到模拟核心（Resources/engine）。这个包坏了，请重新下载。")
             return
         }
         let p = Process()
         p.executableURL = exe
-        p.arguments = argv
-        p.currentDirectoryURL = projectDir
-        append(log: "引擎：\(which)")
+        p.arguments = [module.path, "--fps", String(fps)]
+        p.currentDirectoryURL = GameLibrary.appHome
 
         var env = ProcessInfo.processInfo.environment
         env["NIECHE_HOME"] = GameLibrary.appHome.path
@@ -98,15 +85,21 @@ final class Engine: ObservableObject {
 
         outPipe.fileHandleForReading.readabilityHandler = { [weak self] fh in
             let d = fh.availableData
-            if d.isEmpty { return }
-            self?.ioQueue.async {
-                guard let s = self, s.generation == gen else { return }
-                s.consume(d)
+            guard !d.isEmpty else {
+                fh.readabilityHandler = nil
+                DispatchQueue.main.async { self?.engineGone(gen) }
+                return
             }
+
+            self?.ioQueue.sync { self?.consume(d, gen) }
         }
         errPipe.fileHandleForReading.readabilityHandler = { [weak self] fh in
             let d = fh.availableData
-            guard !d.isEmpty, let s = String(data: d, encoding: .utf8) else { return }
+            guard !d.isEmpty else {
+                fh.readabilityHandler = nil
+                return
+            }
+            let s = String(decoding: d, as: UTF8.self)
             DispatchQueue.main.async { [weak self] in
                 guard let me = self, me.generation == gen else { return }
                 me.append(log: "[引擎] " + s.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -139,13 +132,12 @@ final class Engine: ObservableObject {
         }
         stdinPipe = nil
         audio.stop()
-        ioQueue.async { self.buf.removeAll(keepingCapacity: false) }
         pendingLock.lock(); pending = nil; drainScheduled = false; pendingLock.unlock()
         DispatchQueue.main.async {
             self.running = false
-            self.image = nil
-            self.fps = 0
-            self.frame = 0
+            self.screen.frame = 0
+            self.screen.fps = 0
+            self.screen.image = nil
             self.title = "（未加载模块）"
         }
 
@@ -158,6 +150,12 @@ final class Engine: ObservableObject {
         }
     }
 
+    private func engineGone(_ gen: Int) {
+        guard gen == generation else { return }
+        append(log: "引擎已退出")
+        stop()
+    }
+
     func send(_ obj: [String: Any]) {
         guard let h = stdinPipe?.fileHandleForWriting,
               var d = try? JSONSerialization.data(withJSONObject: obj) else { return }
@@ -165,7 +163,12 @@ final class Engine: ObservableObject {
         try? h.write(contentsOf: d)
     }
 
-    private func consume(_ d: Data) {
+    private func consume(_ d: Data, _ gen: Int) {
+        guard gen >= bufOwner else { return }
+        if gen > bufOwner {
+            bufOwner = gen
+            buf = Data()
+        }
         buf.append(d)
         while true {
             guard buf.count >= 8 else { return }
@@ -176,47 +179,52 @@ final class Engine: ObservableObject {
                 guard buf.count >= 16 + len else { return }
                 let pix = buf.subdata(in: 16..<(16 + len))
                 buf.removeSubrange(0..<(16 + len))
-                render(pix, w, h, Int(no))
+                render(pix, w, h, Int(no), gen)
             } else if tag == Data("AUD0".utf8) {
                 let len = Int(le32(4))
                 guard buf.count >= 8 + len else { return }
                 let body = buf.subdata(in: 8..<(8 + len))
                 buf.removeSubrange(0..<(8 + len))
                 if let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any] {
-                    DispatchQueue.main.async { self.audio.handle(obj) }
+                    onMain(gen) { $0.audio.handle(obj) }
                 }
             } else if tag == Data("EXT0".utf8) {
 
                 let len = Int(le32(4))
                 guard buf.count >= 8 + len else { return }
                 buf.removeSubrange(0..<(8 + len))
-                DispatchQueue.main.async { [weak self] in
-                    self?.append(log: "模块请求退出")
-                    self?.stop()
+                onMain(gen) {
+                    $0.append(log: "模块请求退出")
+                    $0.stop()
                 }
             } else if tag == Data("INP0".utf8) {
                 let len = Int(le32(4))
                 guard buf.count >= 8 + len else { return }
                 let body = buf.subdata(in: 8..<(8 + len))
                 buf.removeSubrange(0..<(8 + len))
-                let gen = generation
                 if let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any] {
-                    DispatchQueue.main.async { [weak self] in self?.askInput(obj, gen) }
+                    onMain(gen) { $0.askInput(obj, gen) }
                 }
             } else if tag == Data("LOG0".utf8) {
                 let len = Int(le32(4))
                 guard buf.count >= 8 + len else { return }
                 let s = String(data: buf.subdata(in: 8..<(8 + len)), encoding: .utf8) ?? ""
                 buf.removeSubrange(0..<(8 + len))
-                DispatchQueue.main.async { self.append(log: s) }
+                onMain(gen) { $0.append(log: s) }
             } else {
                 buf.removeFirst()
             }
         }
     }
 
+    private func onMain(_ gen: Int, _ body: @escaping (Engine) -> Void) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.generation == gen else { return }
+            body(self)
+        }
+    }
+
     private func askInput(_ req: [String: Any], _ gen: Int) {
-        guard gen == generation else { return }
         let title = req["title"] as? String ?? ""
         let limit = req["max"] as? Int ?? 0
         let secret = req["password"] as? Bool ?? false
@@ -244,13 +252,14 @@ final class Engine: ObservableObject {
         return v
     }
 
-    private func render(_ pix: Data, _ w: Int, _ h: Int, _ no: Int) {
+    private func render(_ pix: Data, _ w: Int, _ h: Int, _ no: Int, _ gen: Int) {
         let n = w * h
+        guard n > 0, pix.count >= n * 2 else { return }
         if px32.count != n { px32 = [UInt32](repeating: 0xFF000000, count: n) }
         pix.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
             let src = raw.bindMemory(to: UInt16.self)
             px32.withUnsafeMutableBufferPointer { dst in
-                for i in 0..<min(n, src.count) {
+                for i in 0..<n {
                     let v = src[i]
                     let r = UInt32((v >> 11) & 0x1F)
                     let g = UInt32((v >> 5) & 0x3F)
@@ -278,12 +287,12 @@ final class Engine: ObservableObject {
                           shouldInterpolate: mode.interpolate,
                           intent: .defaultIntent)
         guard let img else { return }
-        publish(img, no, w, h)
+        publish(img, no, w, h, gen)
     }
 
-    private func publish(_ img: CGImage, _ no: Int, _ w: Int, _ h: Int) {
+    private func publish(_ img: CGImage, _ no: Int, _ w: Int, _ h: Int, _ gen: Int) {
         pendingLock.lock()
-        pending = (img, no)
+        pending = (img, no, gen)
         gw = w; gh = h
         framesSinceTick += 1
         let needDrain = !drainScheduled
@@ -299,21 +308,23 @@ final class Engine: ObservableObject {
             let n = self.framesSinceTick
             let ww = self.gw, hh = self.gh
             self.pendingLock.unlock()
-            guard let (i, no) = item else { return }
-            self.width = ww; self.height = hh
-            self.image = i
-            self.frame = no
+            guard let (i, no, owner) = item, owner == self.generation else { return }
+            self.screen.width = ww; self.screen.height = hh
+            self.screen.frame = no
+            self.screen.image = i
             let t = CFAbsoluteTimeGetCurrent()
             if t - self.lastTick >= 0.5 {
-                self.fps = Double(n) / (t - self.lastTick)
+                self.screen.fps = Double(n) / (t - self.lastTick)
                 self.pendingLock.lock(); self.framesSinceTick = 0; self.pendingLock.unlock()
                 self.lastTick = t
             }
         }
     }
 
+    private static let snapshotPath = ProcessInfo.processInfo.environment["NIECHE_SNAPSHOT"]
+
     static func snapshotIfRequested(_ px: [UInt32], _ w: Int, _ h: Int, _ no: Int) {
-        guard let path = ProcessInfo.processInfo.environment["NIECHE_SNAPSHOT"] else { return }
+        guard let path = snapshotPath else { return }
         let want = Int(ProcessInfo.processInfo.environment["NIECHE_SNAPSHOT_FRAME"] ?? "20") ?? 20
         guard no == want else { return }
         let cs = CGColorSpaceCreateDeviceRGB()
@@ -339,18 +350,19 @@ final class Engine: ObservableObject {
 }
 
 struct ScreenView: View {
-    @ObservedObject var engine: Engine
+    let engine: Engine
+    @ObservedObject var screen: ScreenFeed
     var scale: CGFloat
     var rotate: Int
     var smooth: Bool
     @State private var touching = false
 
     var body: some View {
-        let gw = CGFloat(engine.width), gh = CGFloat(engine.height)
+        let gw = CGFloat(screen.width), gh = CGFloat(screen.height)
         let w = gw * scale, h = gh * scale
         let turned = rotate % 180 != 0
         Group {
-            if let img = engine.image {
+            if let img = screen.image {
 
                 Image(img, scale: 1, label: Text("屏幕"))
                     .interpolation(smooth ? .high : .none)
@@ -382,7 +394,7 @@ struct ScreenView: View {
     }
 
     private func guestPoint(_ loc: CGPoint) -> (Int, Int) {
-        let W = CGFloat(engine.width), H = CGFloat(engine.height)
+        let W = CGFloat(screen.width), H = CGFloat(screen.height)
         let x = loc.x / scale, y = loc.y / scale
         let (u, v): (CGFloat, CGFloat)
         switch ((rotate % 360) + 360) % 360 {
@@ -417,7 +429,7 @@ struct ContentView: View {
     var body: some View {
         HStack(alignment: .top, spacing: 14) {
             if libOpen {
-                LibraryPane(lib: lib, selected: $selected, projectDir: engine.projectDir) { g in
+                LibraryPane(lib: lib, selected: $selected) { g in
                     engine.start(module: g.url, fps: fpsTarget)
                 }
                 .transition(.move(edge: .leading).combined(with: .opacity))
@@ -428,7 +440,16 @@ struct ContentView: View {
         }
         .padding(14)
         .onAppear { installKeyMonitor() }
-        .onDisappear { if let m = monitor { NSEvent.removeMonitor(m) } }
+        .onDisappear {
+            if let m = monitor { NSEvent.removeMonitor(m) }
+            monitor = nil
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: NSApplication.didResignActiveNotification)) { _ in
+            guard !heldKeys.isEmpty else { return }
+            heldKeys.removeAll()
+            engine.send(["keys": 0])
+        }
     }
 
     private var libraryToggle: some View {
@@ -456,7 +477,7 @@ struct ContentView: View {
     }
 
     private var screenColumn: some View {
-        ScreenColumn(engine: engine, fitWindow: fitWindow, manualScale: manualScale,
+        ScreenColumn(engine: engine, screen: engine.screen, fitWindow: fitWindow, manualScale: manualScale,
                      rotate: rotate, upscale: upscale)
     }
 
@@ -502,8 +523,7 @@ struct ContentView: View {
                         Text("帧率").font(.caption)
                         HStack(spacing: 8) {
                             Button("\(fpsTarget) fps") { askFps() }
-                            Text("实测 \(String(format: "%.1f", engine.fps))")
-                                .font(.caption).foregroundStyle(.secondary)
+                            MeasuredFps(screen: engine.screen)
                         }
                     }
                 }
@@ -523,6 +543,7 @@ struct ContentView: View {
     }
 
     private func installKeyMonitor() {
+        guard monitor == nil else { return }
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { ev in
 
             if ev.type == .keyUp, let id = keymap.phoneKey(code: ev.keyCode),
@@ -531,6 +552,9 @@ struct ContentView: View {
             }
             if let r = NSApp.keyWindow?.firstResponder,
                r is NSTextView || r is NSTextField { return ev }
+
+            guard engine.running,
+                  ev.modifierFlags.intersection([.command, .control]).isEmpty else { return ev }
             guard let id = keymap.phoneKey(code: ev.keyCode) else { return ev }
 
             if ev.type == .keyDown && ev.isARepeat { return nil }
@@ -568,7 +592,6 @@ struct ContentView: View {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [UTType(filenameExtension: "cbe") ?? .data]
         panel.allowsOtherFileTypes = true
-        panel.directoryURL = engine.projectDir.appendingPathComponent("assets/cbe")
         if panel.runModal() == .OK, let url = panel.url {
             let mounted = lib.mount(url) ?? url
             engine.start(module: mounted, fps: fpsTarget)
@@ -581,25 +604,8 @@ struct NiecheEmuApp: App {
     @StateObject private var engine: Engine
 
     init() {
-        _engine = StateObject(wrappedValue: Engine(projectDir: NiecheEmuApp.findProjectDir()))
-    }
-
-    static func findProjectDir() -> URL {
-        if let e = ProcessInfo.processInfo.environment["NIECHE_DIR"] {
-            return URL(fileURLWithPath: e)
-        }
-
-        if let bundled = Bundle.main.url(forResource: "pyengine", withExtension: nil),
-           FileManager.default.fileExists(
-               atPath: bundled.appendingPathComponent("tools/engine.py").path) {
-            return bundled
-        }
-        if let r = Bundle.main.url(forResource: "project_dir", withExtension: nil),
-           let s = try? String(contentsOf: r, encoding: .utf8) {
-            let p = s.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !p.isEmpty { return URL(fileURLWithPath: p) }
-        }
-        return URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        signal(SIGPIPE, SIG_IGN)
+        _engine = StateObject(wrappedValue: Engine())
     }
 
     var body: some Scene {
@@ -621,8 +627,17 @@ struct NiecheEmuApp: App {
     }
 }
 
+struct MeasuredFps: View {
+    @ObservedObject var screen: ScreenFeed
+    var body: some View {
+        Text("实测 \(String(format: "%.1f", screen.fps))")
+            .font(.caption).foregroundStyle(.secondary)
+    }
+}
+
 struct ScreenColumn: View {
-    @ObservedObject var engine: Engine
+    let engine: Engine
+    @ObservedObject var screen: ScreenFeed
     var fitWindow: Bool
     var manualScale: CGFloat
     var rotate: Int
@@ -631,17 +646,17 @@ struct ScreenColumn: View {
     var body: some View {
         GeometryReader { geo in
             let turned = rotate % 180 != 0
-            let gw = CGFloat(max(engine.width, 1)), gh = CGFloat(max(engine.height, 1))
+            let gw = CGFloat(max(screen.width, 1)), gh = CGFloat(max(screen.height, 1))
             let needW = turned ? gh : gw, needH = turned ? gw : gh
             let fitScale = max(1, min(floor(geo.size.width / needW),
                                       floor((geo.size.height - 26) / needH)))
             let s = fitWindow ? fitScale : manualScale
             VStack(spacing: 6) {
                 Spacer(minLength: 0)
-                ScreenView(engine: engine, scale: s, rotate: rotate,
+                ScreenView(engine: engine, screen: screen, scale: s, rotate: rotate,
                            smooth: upscale.interpolate)
                 Text(verbatim: String(format: "帧 %d · %.1f fps · %d×%@",
-                                      engine.frame, engine.fps, Int(s),
+                                      screen.frame, screen.fps, Int(s),
                                       upscale == .nearest ? "" : " · " + upscale.rawValue))
                     .font(.caption).foregroundStyle(.secondary)
                 Spacer(minLength: 0)
