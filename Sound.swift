@@ -25,6 +25,13 @@ final class AudioOut {
         didSet { sample?.volume = volume }
     }
 
+    var held = false {
+        didSet {
+            guard held != oldValue, enabled else { return }
+            if held { pause() } else if !bgmPaused { resume() }
+        }
+    }
+
     func handle(_ event: [String: Any]) {
         switch event["op"] as? String {
         case "play":
@@ -32,7 +39,9 @@ final class AudioOut {
             let url = URL(fileURLWithPath: path), loop = event["loop"] as? Bool ?? false
             bgm = loop ? url : nil
             bgmPaused = false
-            if enabled { play(url, loop: loop) }
+            guard enabled else { return }
+            play(url, loop: loop)
+            if held { pause() }
         case "stop":
             bgm = nil
             if enabled { silence() }
@@ -41,7 +50,7 @@ final class AudioOut {
             if enabled { pause() }
         case "resume":
             bgmPaused = false
-            guard enabled else { return }
+            guard enabled, !held else { return }
             if curPath == nil, let b = bgm { play(b, loop: true) } else { resume() }
         default:
             break

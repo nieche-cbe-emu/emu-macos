@@ -36,7 +36,7 @@ for SDK in $SDKS; do
        -sdk "$SDK" \
        -framework SwiftUI -framework AppKit -framework AVFoundation \
        -o "$APP/Contents/MacOS/NiecheEmu" \
-       NiecheEmu.swift Library.swift MirrorSafety.swift Upscale.swift Keypad.swift Sound.swift 2>/tmp/nieche-swiftc.log; then
+       NiecheEmu.swift Library.swift MirrorSafety.swift Upscale.swift Keypad.swift Sound.swift Cheat.swift 2>/tmp/nieche-swiftc.log; then
     BUILT="$SDK"
     break
   fi

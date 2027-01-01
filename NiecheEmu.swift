@@ -19,6 +19,8 @@ final class Engine: ObservableObject {
     @Published var logs: [String] = []
     @Published var title: String = "（未加载模块）"
     @Published var running = false
+    @Published var cheats: CheatState?
+    private(set) var paused = false
 
     private var proc: Process?
     private var stdinPipe: Pipe?
@@ -108,6 +110,7 @@ final class Engine: ObservableObject {
         do {
             try p.run()
             proc = p
+            for id in CheatSwitches.on { cheat("set \(id) 1") }
             DispatchQueue.main.async {
                 self.title = module.deletingPathExtension().lastPathComponent
                 self.running = true
@@ -132,9 +135,12 @@ final class Engine: ObservableObject {
         }
         stdinPipe = nil
         audio.stop()
+        audio.held = false
+        paused = false
         pendingLock.lock(); pending = nil; drainScheduled = false; pendingLock.unlock()
         DispatchQueue.main.async {
             self.running = false
+            self.cheats = nil
             self.screen.frame = 0
             self.screen.fps = 0
             self.screen.image = nil
@@ -163,6 +169,15 @@ final class Engine: ObservableObject {
         try? h.write(contentsOf: d)
     }
 
+    func cheat(_ command: String) { send(["cheat": command]) }
+
+    func pause(_ on: Bool) {
+        guard paused != on else { return }
+        paused = on
+        send(["pause": on])
+        audio.held = on
+    }
+
     private func consume(_ d: Data, _ gen: Int) {
         guard gen >= bufOwner else { return }
         if gen > bufOwner {
@@ -170,50 +185,40 @@ final class Engine: ObservableObject {
             buf = Data()
         }
         buf.append(d)
-        while true {
-            guard buf.count >= 8 else { return }
-            let tag = buf.prefix(4)
-            if tag == Data("FRM0".utf8) {
+        while buf.count >= 8 {
+            let tag = String(decoding: buf.prefix(4), as: UTF8.self)
+            switch tag {
+            case "FRM0":
                 guard buf.count >= 16 else { return }
                 let no = le32(4), w = Int(le16(8)), h = Int(le16(10)), len = Int(le32(12))
                 guard buf.count >= 16 + len else { return }
                 let pix = buf.subdata(in: 16..<(16 + len))
                 buf.removeSubrange(0..<(16 + len))
                 render(pix, w, h, Int(no), gen)
-            } else if tag == Data("AUD0".utf8) {
+            case "AUD0", "EXT0", "INP0", "LOG0", "CHT0":
                 let len = Int(le32(4))
                 guard buf.count >= 8 + len else { return }
                 let body = buf.subdata(in: 8..<(8 + len))
                 buf.removeSubrange(0..<(8 + len))
-                if let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any] {
-                    onMain(gen) { $0.audio.handle(obj) }
-                }
-            } else if tag == Data("EXT0".utf8) {
-
-                let len = Int(le32(4))
-                guard buf.count >= 8 + len else { return }
-                buf.removeSubrange(0..<(8 + len))
-                onMain(gen) {
-                    $0.append(log: "模块请求退出")
-                    $0.stop()
-                }
-            } else if tag == Data("INP0".utf8) {
-                let len = Int(le32(4))
-                guard buf.count >= 8 + len else { return }
-                let body = buf.subdata(in: 8..<(8 + len))
-                buf.removeSubrange(0..<(8 + len))
-                if let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any] {
-                    onMain(gen) { $0.askInput(obj, gen) }
-                }
-            } else if tag == Data("LOG0".utf8) {
-                let len = Int(le32(4))
-                guard buf.count >= 8 + len else { return }
-                let s = String(data: buf.subdata(in: 8..<(8 + len)), encoding: .utf8) ?? ""
-                buf.removeSubrange(0..<(8 + len))
-                onMain(gen) { $0.append(log: s) }
-            } else {
+                onMain(gen) { $0.handle(tag, body, gen) }
+            default:
                 buf.removeFirst()
             }
+        }
+    }
+
+    private func handle(_ tag: String, _ body: Data, _ gen: Int) {
+        switch tag {
+        case "LOG0":
+            append(log: String(decoding: body, as: UTF8.self))
+        case "EXT0":
+            append(log: "模块请求退出")
+            stop()
+        case "CHT0":
+            cheats = try? JSONDecoder().decode(CheatState.self, from: body)
+        default:
+            guard let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else { return }
+            if tag == "AUD0" { audio.handle(obj) } else { askInput(obj, gen) }
         }
     }
 
@@ -446,10 +451,14 @@ struct ContentView: View {
         }
         .onReceive(NotificationCenter.default.publisher(
             for: NSApplication.didResignActiveNotification)) { _ in
-            guard !heldKeys.isEmpty else { return }
-            heldKeys.removeAll()
-            engine.send(["keys": 0])
+            releaseKeys()
         }
+    }
+
+    private func releaseKeys() {
+        guard !heldKeys.isEmpty else { return }
+        heldKeys.removeAll()
+        engine.send(["keys": 0])
     }
 
     private var libraryToggle: some View {
@@ -526,6 +535,10 @@ struct ContentView: View {
                             MeasuredFps(screen: engine.screen)
                         }
                     }
+                    GridRow {
+                        Text("修改").font(.caption)
+                        CheatButton(engine: engine, willOpen: releaseKeys)
+                    }
                 }
                 Divider()
                 KeypadView(map: keymap, held: $heldKeys, send: { mask in
@@ -553,7 +566,7 @@ struct ContentView: View {
             if let r = NSApp.keyWindow?.firstResponder,
                r is NSTextView || r is NSTextField { return ev }
 
-            guard engine.running,
+            guard engine.running, !engine.paused,
                   ev.modifierFlags.intersection([.command, .control]).isEmpty else { return ev }
             guard let id = keymap.phoneKey(code: ev.keyCode) else { return ev }
 
