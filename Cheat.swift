@@ -44,7 +44,7 @@ struct CheatButton: View {
             open = true
         }
         .disabled(!engine.running)
-        .sheet(isPresented: $open) { CheatPanel(engine: engine) }
+        .sheet(isPresented: $open, onDismiss: { engine.pause(false) }) { CheatPanel(engine: engine) }
         .onChange(of: engine.running) { r in if !r { open = false } }
     }
 }
